@@ -47,6 +47,7 @@ typedef unsigned long ulong;
 #define HTTP_STORAGE_UBI 2
 #define HTTP_STORAGE_OP_READ 1
 #define HTTP_STORAGE_OP_WRITE 2
+#define HTTPD_UBI_PART "ubi_device"
 #define IS_ERR(p) ((uintptr_t)(p)>=(uintptr_t)-4095)
 struct mtd_info {int type;u64 size;unsigned int erasesize,writesize;const char *name;struct mtd_info *parent;};
 struct erase_info {struct mtd_info *mtd;u64 addr;size_t len;};
@@ -61,12 +62,14 @@ static ulong backup_at,upload_addr;
 static const char *phase;
 static long bad_at,error_at,corrupt_at;
 static unsigned int erases,writes,references;
+static int attached,detach_fail;
+static int tyfza1_detach_for_raw_write(void){if(detach_fail)return -EBUSY;attached=0;return 0;}
 static size_t physical(struct mtd_info *m,size_t off){return off+(m==&data?0x200000:0);}
 static int mtd_is_partition(struct mtd_info *m){return m->parent!=NULL;}
 static void service_network(void) {}
 static int mtd_probe_devices(void){return 0;}
 static struct mtd_info *get_mtd_device_nm(const char *name){
- struct mtd_info *m=!strcmp(name,"data")?&data:!strcmp(name,"boot")?&boot:!strcmp(name,"nand0")?&whole:NULL;
+ struct mtd_info *m=!strcmp(name,data.name)?&data:!strcmp(name,"boot")?&boot:!strcmp(name,"nand0")?&whole:NULL;
  if(m)references++;return m?m:(void *)(uintptr_t)-ENODEV;
 }
 static void put_mtd_device(struct mtd_info *m){(void)m;references--;}
@@ -76,6 +79,7 @@ static int mtd_block_isbad(struct mtd_info *m,u64 off){
  return at==error_at?-EIO:at==bad_at;
 }
 static int mtd_erase(struct mtd_info *m,struct erase_info *e){
+ if(attached&&!strcmp(m->name,HTTPD_UBI_PART))return -EBUSY;
  if(e->addr+e->len>m->size || mtd_block_isbad(m,e->addr))return -EIO;
  memset(flash+physical(m,e->addr),0xff,e->len);erases++;return 0;
 }
@@ -102,6 +106,7 @@ static int ubi_volume_read(const char *name,void *p,size_t off,size_t n){(void)n
 '''
         tail = r'''
 int run(const char *target,const void *image,size_t size,size_t offset,int bad,int fault){
+ data.name=!strcmp(target,HTTPD_UBI_PART)?HTTPD_UBI_PART:"data";attached=1;detach_fail=(fault==3);
  memset(flash,0xa5,sizeof(flash));erases=writes=references=0;
  bad_at=bad<0?-1:0x200000+bad*0x20000;
  error_at=fault==1?0x260000:-1;corrupt_at=fault==2?0x260000:-1;
@@ -161,6 +166,12 @@ void copy_flash(void *out,size_t offset,size_t size){memcpy(out,flash+offset,siz
         self.assertEqual(self.lib.metric(0), 0)
         self.assertEqual(self.lib.metric(1), 0)
         self.assertEqual(self.flash(0x200000, SIZE), b'\xa5' * SIZE)
+
+    def test_raw_ubi_partition_requires_successful_detach(self):
+        self.assertNotEqual(self.write(self.image(),target='ubi_device',fault=3),0)
+        self.assertEqual(self.lib.metric(0),0)
+        self.assertEqual(self.write(self.image(),target='ubi_device'),0)
+        self.assertEqual(self.flash(0x200000,SIZE),self.image())
 
     def test_subrange_bad_gap_preserves_bytes_outside_requested_range(self):
         image = b'\xff' * BLOCK + b'\x03' * BLOCK

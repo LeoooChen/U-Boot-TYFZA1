@@ -27,7 +27,7 @@ const document = {
 const device={model:'TYFZA1',ram_bytes:536870912,flash_bytes:268435456,version:'U-Boot TYFZA1 1.1',
  project_version:'1.1',build_commit:'abcdef0-dirty',boot_config:'conf-1',link_speed_mbps:1000,link_full_duplex:true,ubi:true,board_data:[]};
 const context=vm.createContext({document,navigator:{language:'en'},location:{hostname:'127.0.0.1',port:'8924'},
- assert,device,console,setTimeout(){},clearTimeout(){},fetch:async url=>{
+ assert,device,console,AbortController,setTimeout(){},clearTimeout(){},fetch:async url=>{
  assert(['/api/device','/api/storage','/api/task'].includes(url));
  return {ok:true,json:async()=>url==='/api/device'?device:url==='/api/storage'?{targets:[]}:{busy:false}};
 }});
@@ -81,6 +81,16 @@ vm.runInContext(script,context);
   await vm.runInContext('monitor()',context);
   assert.equal(requests,2,'Failed boot must resume task and link polling');
  }finally{context.setTimeout=originalTimeout;context.fetch=originalFetch;}
+ let now=0,polls=0;
+ context.Date={now:()=>now};
+ context.setTimeout=(callback,delay)=>{if(delay===700){now+=700;callback()}};
+ context.fetch=async()=>{polls++;throw new Error('link down')};
+ try{
+  await assert.rejects(vm.runInContext('waitTask(17)',context),/Connection lost|连接中断/);
+  assert(polls>1&&now>=30000&&now<31000);
+  polls=0;context.fetch=async()=>{if(++polls===1)throw new Error('link down');return {ok:true,json:async()=>({id:17,state:'done',code:0})}};
+  assert.equal((await vm.runInContext('waitTask(17)',context)).id,17);
+ }finally{delete context.Date;context.setTimeout=originalTimeout;context.fetch=originalFetch;}
  await vm.runInContext(`remoteBusy=false;run(async()=>{throw new Error('Choose a firmware file')})`,context);
  vm.runInContext("status({busy:false,phase:'idle',output:''})",context);
  assert.equal(document.getElementById('output').textContent,'Choose a firmware file');
@@ -113,6 +123,6 @@ vm.runInContext(script,context);
   await vm.runInContext("el('ubootButton').onclick()",context);assert.equal(attempts,2,'U-Boot update must not depend on Linux configuration');
  }finally{context.savedTask=savedTask;context.savedUpload=savedUpload;vm.runInContext('task=savedTask;upload=savedUpload;localError=""',context);}
  const restore=JSON.parse(await vm.runInContext(fs.readFileSync(path.join(__dirname,'browser_restore_fixture.js'),'utf8'),context));
- assert.equal(restore.results.length,5);
- console.log('Version/commit, both boards, translation, file selection and five restore flows passed');
+ assert.equal(restore.results.length,6);
+ console.log('Version/commit, both boards, translation, file selection and six restore flows passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

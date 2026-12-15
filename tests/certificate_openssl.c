@@ -43,8 +43,15 @@ out:
 	return ret;
 }
 
+static const struct tyf_crypto crypto = { host_sha256, host_verify_pss };
+
 int tyfza1_loader_certificates(const void *data, size_t size)
 {
-	const struct tyf_crypto crypto = { host_sha256, host_verify_pss };
 	return tyf_verify_certificates(data, size, &crypto);
+}
+
+int tyfza1_loader_update_first(const void *next, size_t next_size, const void *current,
+			       size_t current_size)
+{
+	return tyf_verify_update_first(next, next_size, current, current_size, &crypto);
 }

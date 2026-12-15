@@ -140,7 +140,7 @@ static int key_link(const struct cert *parent, unsigned int id, const struct cer
 	return key && same(key, &child->key) ? 0 : -1;
 }
 
-int tyf_verify_certificates(const void *loader, size_t size, const struct tyf_crypto *crypto)
+static int collect_certificates(const unsigned char *base, struct tyf_payload input[6])
 {
 	static const unsigned char ids[6][16] = {
 		{0x82,0x7e,0xe8,0x90,0xf8,0x60,0xe4,0x11,0xa1,0xb4,0x77,0x7a,0x21,0xb4,0xf9,0x4c},
@@ -150,6 +150,27 @@ int tyf_verify_certificates(const void *loader, size_t size, const struct tyf_cr
 		{0xe2,0xb2,0x0c,0x20,0x5e,0x63,0xe4,0x11,0x9c,0xe8,0xab,0xcc,0xf9,0x2b,0xb6,0x66},
 		{0x8e,0xc4,0xc1,0xf3,0x5d,0x63,0xe4,0x11,0xa7,0xa9,0x87,0xee,0x40,0xb2,0x3f,0xa7},
 	};
+	size_t pos;
+	unsigned int found = 0, index, id;
+	for (pos = 16; pos < 16 + 32 * 40; pos += 40) {
+		uint64_t offset = 0, length = 0;
+		if (!memcmp(base + pos, (unsigned char[16]){0}, 16)) break;
+		for (index = 0; index < 8; index++) {
+			offset |= (uint64_t)base[pos + 16 + index] << (8 * index);
+			length |= (uint64_t)base[pos + 24 + index] << (8 * index);
+		}
+		for (id = 0; id < 6; id++) {
+			if (memcmp(base + pos, ids[id], 16)) continue;
+			input[id] = (struct tyf_payload){ base + offset, length };
+			found |= 1U << id;
+		}
+	}
+	return found == 63 ? 0 : -1;
+}
+
+static int verify_certificates(const struct tyf_payload input[6], const struct tyf_fip *fw,
+			       const struct tyf_crypto *crypto)
+{
 	static const unsigned int allowed[6][4] = {
 		{1,302,303,0}, {1,501,0,0}, {2,1101,0,0}, {1,201,202,203}, {1,603,0,0}, {2,1201,0,0}
 	};
@@ -157,29 +178,12 @@ int tyf_verify_certificates(const void *loader, size_t size, const struct tyf_cr
 	static const unsigned char digest_prefix[] = {
 		0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0,4,0x20
 	};
-	const unsigned char *base = loader, *p;
-	struct tyf_fip fw;
-	struct tyf_payload input[6] = {0}, images[3];
+	const struct tyf_payload images[] = { fw->bl2, fw->bl31, fw->bl33 };
+	const unsigned char *p;
 	struct cert certs[6];
 	const struct der *value;
-	size_t pos;
-	unsigned int found = 0, i, j, copy;
+	unsigned int i, j;
 	unsigned char hash[32];
-	if (tyf_parse_loader(loader, size, &fw)) return -1;
-	for (copy = 0; copy < 2; copy++) {
-		base = (const unsigned char *)loader + (copy ? TYF_FIP1_OFFSET : TYF_FIP0_OFFSET);
-		found = 0;
-		for (pos = 16; pos < 16 + 32 * 40; pos += 40) {
-			uint64_t offset = 0, length = 0;
-			if (!memcmp(base + pos, (unsigned char[16]){0}, 16)) break;
-			for (i = 0; i < 8; i++) { offset |= (uint64_t)base[pos+16+i] << (8*i); length |= (uint64_t)base[pos+24+i] << (8*i); }
-			for (j = 0; j < 6; j++) if (!memcmp(base + pos, ids[j], 16)) {
-				if (copy && (input[j].size != length || memcmp(input[j].data, base + offset, length))) return -1;
-				input[j] = (struct tyf_payload) { base + offset, length }; found |= 1U << j;
-			}
-		}
-		if (found != 63) return -1;
-	}
 	for (i = 0; i < 6; i++) {
 		if (parse_cert(&input[i], &certs[i], crypto)) return -1;
 		for (j = 0; j < 4 && allowed[i][j]; j++) if (!find(&certs[i], allowed[i][j])) return -1;
@@ -190,7 +194,6 @@ int tyf_verify_certificates(const void *loader, size_t size, const struct tyf_cr
 	if (!same(&certs[0].key, &certs[3].key) || key_link(&certs[0],302,&certs[1]) ||
 	    key_link(&certs[0],303,&certs[2]) || key_link(&certs[1],501,&certs[4]) ||
 	    key_link(&certs[2],1101,&certs[5])) return -1;
-	images[0] = fw.bl2; images[1] = fw.bl31; images[2] = fw.bl33;
 	for (i = 0; i < 3; i++) {
 		value = find(&certs[3+i], hash_ids[i]);
 		if (value->size != 51 || memcmp(value->raw, digest_prefix, sizeof(digest_prefix))) return -1;
@@ -199,4 +202,37 @@ int tyf_verify_certificates(const void *loader, size_t size, const struct tyf_cr
 		if (memcmp(p, hash, sizeof(hash))) return -1;
 	}
 	return 0;
+}
+
+int tyf_verify_certificates(const void *loader, size_t size, const struct tyf_crypto *crypto)
+{
+	const unsigned char *boot = loader;
+	struct tyf_payload primary[6], secondary[6];
+	struct tyf_fip fw;
+	unsigned int index;
+	if (tyf_parse_loader(boot, size, &fw) ||
+	    collect_certificates(boot + TYF_FIP0_OFFSET, primary) ||
+	    collect_certificates(boot + TYF_FIP1_OFFSET, secondary)) return -1;
+	for (index = 0; index < 6; index++)
+		if (primary[index].size != secondary[index].size ||
+		    memcmp(primary[index].data, secondary[index].data, primary[index].size)) return -1;
+	return verify_certificates(primary, &fw, crypto);
+}
+
+int tyf_verify_update_first(const void *next, size_t next_size, const void *current,
+			    size_t current_size, const struct tyf_crypto *crypto)
+{
+	static const size_t offsets[] = { TYF_FIP0_OFFSET, TYF_FIP1_OFFSET };
+	unsigned int copies = tyf_loader_compatible_copies(next, next_size, current, current_size);
+	unsigned int copy;
+	if (!copies) return -1;
+	for (copy = 0; copy < 2; copy++) {
+		const unsigned char *fip = (const unsigned char *)current + offsets[copy];
+		struct tyf_payload certs[6];
+		struct tyf_fip fw;
+		if ((copies & (1U << copy)) && !tyf_parse_fip(fip, TYF_FIP_SIZE, &fw) &&
+		    !collect_certificates(fip, certs) && !verify_certificates(certs, &fw, crypto))
+			return copy ^ 1;
+	}
+	return -1;
 }

@@ -35,3 +35,5 @@ static int ubi_volume_read_quiet(char *name, char *out, loff_t off, size_t size)
 	unmap_sysmem(data);
 	return 0;
 }
+
+bool tyfza1_restore_reboot_required(void){return false;}

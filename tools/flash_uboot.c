@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include <mtd/mtd-user.h>
 #include <openssl/sha.h>
-#include "formats.h"
+#include "certificates.h"
 
 int tyfza1_loader_certificates(const void *data, size_t size);
 
@@ -42,18 +42,20 @@ out:
 }
 
 static const char *select_boot_profile(const unsigned char *bundle, const unsigned char *current,
-			       struct tyf_payload *selected)
+			       struct tyf_payload *selected, int *first)
 {
 	static const char *names[] = { "4ge", "2p5g" };
 	const char *match = NULL;
 	struct tyf_payload image;
 	unsigned int i;
 	for (i = 0; i < 2; i++) {
+		int candidate_first;
 		if (tyf_select_loader(bundle, TYF_BUNDLE_HEADER + 2 * TYF_BOOT_SIZE, names[i], &image) ||
 		    tyfza1_loader_certificates(image.data, image.size)) return NULL;
-		if (!tyf_loader_preserves_device(image.data, image.size, current, TYF_BOOT_SIZE)) {
+		candidate_first = tyfza1_loader_update_first(image.data, image.size, current, TYF_BOOT_SIZE);
+		if (candidate_first >= 0) {
 			if (match) return NULL;
-			match = names[i]; *selected = image;
+			match = names[i]; *selected = image; *first = candidate_first;
 		}
 	}
 	return match;
@@ -77,17 +79,18 @@ static int boot_device(char name[64])
 	return found ? 0 : -1;
 }
 
-static int write_fips(int fd, const unsigned char *image)
+static int write_fips(int fd, const unsigned char *image, int first)
 {
 	unsigned char check[0x20000];
-	const off_t starts[] = { TYF_FIP1_OFFSET, TYF_FIP0_OFFSET };
+	const off_t starts[] = { TYF_FIP0_OFFSET, TYF_FIP1_OFFSET };
 	struct erase_info_user erase;
-	unsigned int copy;
+	int copy, pass;
 	off_t offset;
 	/* Complete bad-block checks before the first erase. Preserve physical offsets. */
 	for (offset = TYF_FIP0_OFFSET; offset < TYF_FIP1_OFFSET + TYF_FIP_SIZE; offset += sizeof(check))
 		if (ioctl(fd, MEMGETBADBLOCK, &offset)) return -1;
-	for (copy = 0; copy < 2; copy++) {
+	for (pass = 0; pass < 2; pass++) {
+		copy = first ^ pass;
 		for (offset = starts[copy]; offset < starts[copy] + TYF_FIP_SIZE; offset += sizeof(check)) {
 			erase = (struct erase_info_user) { .start = offset, .length = sizeof(check) };
 			if (ioctl(fd, MEMERASE, &erase) ||
@@ -96,7 +99,7 @@ static int write_fips(int fd, const unsigned char *image)
 			    memcmp(check, image + offset, sizeof(check))) return -1;
 		}
 		sync();
-		printf("FIP%u written and read back.\n", 1 - copy);
+		printf("FIP%d written and read back.\n", copy);
 	}
 	return 0;
 }
@@ -109,7 +112,7 @@ int main(int argc, char **argv)
 	unsigned char *bundle = NULL, *current = NULL, digest[SHA256_DIGEST_LENGTH];
 	struct tyf_payload selected;
 	struct mtd_info_user info;
-	int fd = -1, saved = -1, result = 1;
+	int fd = -1, saved = -1, result = 1, first;
 	unsigned int i;
 	if ((!checking && argc != 2) || (checking && argc != 3 && argc != 4)) {
 		fprintf(stderr, "Usage: %s [--check] universal.bin [boot-backup.bin for offline check]\n", argv[0]);
@@ -135,12 +138,13 @@ int main(int argc, char **argv)
 		if (current && transfer(fd, current, TYF_BOOT_SIZE, 0, 0)) { free(current); current = NULL; }
 	}
 	if (!current) { fprintf(stderr, "Cannot read the complete existing boot image\n"); goto out; }
-	variant = select_boot_profile(bundle, current, &selected);
-	if (!variant) { fprintf(stderr, "Package signatures or local BL2/BL31/GPT profile do not match\n"); goto out; }
+	variant = select_boot_profile(bundle, current, &selected, &first);
+	if (!variant) { fprintf(stderr, "No matching package and compatible, verified existing FIP to preserve\n"); goto out; }
 	SHA256(selected.data, selected.size, digest);
 	printf("Matching boot profile %s; 2 MiB loader SHA256: ", variant);
 	for (i = 0; i < sizeof(digest); i++) printf("%02x", digest[i]);
 	putchar('\n');
+	printf("FIP%d will be written first; FIP%d stays untouched until readback passes.\n", first, first ^ 1);
 	if (checking) { puts("Package and boot compatibility checks passed; Flash unchanged."); result = 0; goto out; }
 	snprintf(backup, sizeof(backup), "tyfza1-boot-backup-%ld-%ld.bin", (long)time(NULL), (long)getpid());
 	saved = open(backup, O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -149,7 +153,7 @@ int main(int argc, char **argv)
 	}
 	close(saved); saved = -1;
 	printf("Boot backup: %s\n", backup); fflush(stdout);
-	if (write_fips(fd, selected.data)) { perror("NAND write/readback failed"); goto out; }
+	if (write_fips(fd, selected.data, first)) { perror("NAND write/readback failed"); goto out; }
 	puts("U-Boot installed. Reboot to start it."); result = 0;
 out:
 	if (saved >= 0) close(saved);

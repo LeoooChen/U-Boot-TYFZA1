@@ -35,7 +35,7 @@ static struct mtd_info nand={0x20000};
 static unsigned char cache[32768];
 static size_t strlcpy(char *d,const char *s,size_t n){if(n)snprintf(d,n,"%s",s);return strlen(s);}
 static unsigned char byte_at(size_t i){return i%251;}
-static int mtd_block_isbad(struct mtd_info *m,u64 off){(void)m;return off/0x20000==(u64)bad_block;}
+static int mtd_block_isbad(struct mtd_info *m,u64 off){(void)m;return fault==4?-ETIMEDOUT:off/0x20000==(u64)bad_block;}
 static int mtd_read(struct mtd_info *m,u64 off,size_t n,size_t *done,void *buf){
  (void)m;calls++;if(fault==2)return -EIO;*done=fault==3?n-1:n;
  for(size_t i=0;i<*done;i++)((unsigned char*)buf)[i]=byte_at(off+i);
@@ -76,7 +76,7 @@ int metric(int n){return n==0?calls:n==1?file.index:job_result;}
     def test_corrected_ecc_is_readable_but_short_or_failed_reads_never_advance(self):
         self.lib.setup(1,0,0,100,-1,1)
         self.assertEqual(len(self.collect()),106)
-        for raw,err in ((1,2),(1,3),(0,2)):
+        for raw,err in ((1,2),(1,3),(1,4),(0,2)):
             self.lib.setup(raw,0,0,100,-1,err)
             self.assertEqual(self.collect(),b'HEADER')
             self.assertEqual(self.lib.metric(1),6);self.assertEqual(self.lib.metric(2),-5)

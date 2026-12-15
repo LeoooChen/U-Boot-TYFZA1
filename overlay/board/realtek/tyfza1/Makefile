@@ -2,7 +2,7 @@
 obj-y += tyfza1.o
 obj-y += board-ui.o
 obj-y += formats.o sysupgrade.o
-obj-y += recovery.o
+obj-y += recovery.o stock.o
 obj-y += restore.o
 obj-y += boot-config.o ni-gigabit.o
 obj-y += certificates.o certificate-crypto.o

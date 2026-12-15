@@ -107,6 +107,17 @@ static int gpt_checksums_valid(const unsigned char *data)
 	return 1;
 }
 
+static uint64_t fip_used_bytes(const unsigned char *fip)
+{
+	uint64_t used = 0;
+	size_t pos;
+	for (pos = 16; !zeros(fip + pos, 16); pos += 40) {
+		uint64_t end = le64(fip + pos + 16) + le64(fip + pos + 24);
+		if (end > used) used = end;
+	}
+	return used;
+}
+
 static int gpt_fip_sizes_valid(const unsigned char *data, const unsigned char *next)
 {
 	const size_t offsets[] = { TYF_FIP0_OFFSET, TYF_FIP1_OFFSET };
@@ -114,13 +125,8 @@ static int gpt_fip_sizes_valid(const unsigned char *data, const unsigned char *n
 	unsigned int i, j;
 	for (i = 0; i < 2; i++) {
 		const unsigned char *fip = next + offsets[i];
-		uint64_t used = 0;
-		size_t pos;
 		/* next has already passed tyf_parse_loader(), including ToC bounds. */
-		for (pos = 16; !zeros(fip + pos, 16); pos += 40) {
-			uint64_t end = le64(fip + pos + 16) + le64(fip + pos + 24);
-			if (end > used) used = end;
-		}
+		uint64_t used = fip_used_bytes(fip);
 		for (j = 0; j < 2; j++) {
 			const unsigned char *entry = data + tables[j] + i * 128;
 			uint64_t first = le64(entry + 32), last = le64(entry + 40);
@@ -158,8 +164,8 @@ static int same_boot_layout(const unsigned char *current, const unsigned char *n
 	return 1;
 }
 
-int tyf_loader_preserves_device(const void *next_data, size_t next_size,
-			       const void *current_data, size_t current_size)
+unsigned int tyf_loader_compatible_copies(const void *next_data, size_t next_size,
+					  const void *current_data, size_t current_size)
 {
 	const unsigned char *next = next_data, *current = current_data;
 	const size_t offsets[] = { TYF_FIP0_OFFSET, TYF_FIP1_OFFSET };
@@ -169,16 +175,25 @@ int tyf_loader_preserves_device(const void *next_data, size_t next_size,
 	    !gpt_checksums_valid(current) || !gpt_checksums_valid(next) ||
 	    !gpt_fip_sizes_valid(current, next) || !gpt_fip_sizes_valid(next, next) ||
 	    !same_boot_layout(current, next, 0, TYF_FIP0_OFFSET) ||
-	    !same_boot_layout(current, next, 0x1c0000, TYF_BOOT_SIZE)) return -1;
+	    !same_boot_layout(current, next, 0x1c0000, TYF_BOOT_SIZE)) return 0;
 	/* An interrupted update may leave old/new BL33s or one invalid ToC. */
 	for (i = 0; i < 2; i++) {
+		uint64_t last = le64(current + 0x400 + i * 128 + 40);
+		uint64_t capacity = (last + 1) * 512 - offsets[i];
 		if (tyf_parse_fip(current + offsets[i], TYF_FIP_SIZE, &old)) continue;
+		if (fip_used_bytes(current + offsets[i]) > capacity) continue;
 		if (old.bl2.size != image.bl2.size || old.bl31.size != image.bl31.size ||
 		    memcmp(old.bl2.data, image.bl2.data, old.bl2.size) ||
 		    memcmp(old.bl31.data, image.bl31.data, old.bl31.size)) continue;
-		matched++;
+		matched |= 1U << i;
 	}
-	return matched ? 0 : -1;
+	return matched;
+}
+
+int tyf_loader_preserves_device(const void *next, size_t next_size,
+			       const void *current, size_t current_size)
+{
+	return tyf_loader_compatible_copies(next, next_size, current, current_size) ? 0 : -1;
 }
 
 int tyf_select_loader(const void *data, size_t size, const char *variant,

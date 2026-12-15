@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include "certificates.h"
 #include "formats.h"
 typedef unsigned long ulong;
 typedef uint32_t u32;
@@ -59,7 +60,7 @@ static void put_mtd_device(struct mtd_info *mtd) { (void)mtd; references--; }
 static void *map_sysmem(ulong address, size_t size) { (void)size; return (void *)address; }
 static ulong map_to_sysmem(const void *address) { return (ulong)address; }
 static void unmap_sysmem(const void *address) { (void)address; }
-static int ubi_detach(void) { return detach_error; }
+static int tyfza1_detach_for_raw_write(void) { return detach_error; }
 static int mtd_block_isbad(struct mtd_info *mtd, size_t offset)
 {
 	size_t i;
@@ -94,6 +95,6 @@ static int mtd_erase(struct mtd_info *mtd, struct erase_info *erase)
 	return 0;
 }
 
-int tyfza1_validate_loader(ulong address, size_t size);
+int tyfza1_validate_loader(ulong address, size_t size, bool local_backup);
 int tyfza1_loader_certificates(const void *loader, size_t size);
 int tyfza1_install_loader(ulong address, size_t size, bool bl2, void (*poll)(void));

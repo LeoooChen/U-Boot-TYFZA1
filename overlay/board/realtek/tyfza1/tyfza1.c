@@ -98,7 +98,7 @@ int board_late_init(void)
 	env_set("b_conf", NULL);
 	/* Existing OEM NAND environments must not replace the new recovery entry. */
 	env_set("bootcmd", "bootmenu 3");
-	env_set("bootmenu_0", "Start OpenWrt=tyfboot; tyfrecovery");
+	env_set("bootmenu_0", "Start system=tyfboot; tyfrecovery");
 	env_set("bootmenu_1", "Web recovery=tyfrecovery");
 	env_set("boot_production", "tyfboot");
 	/* Reset was latched in board_init. Both boards share the status lamps. */
@@ -117,6 +117,10 @@ static int tyfza1_boot(struct cmd_tbl *cmdtp, int flag, int argc, char *const ar
 	void *image;
 	int ret;
 
+	if (tyfza1_restore_reboot_required()) {
+		puts("Reboot after NAND restore before starting a system.\n");
+		return CMD_RET_FAILURE;
+	}
 	if (!conf) {
 		puts("Select and save the OpenWrt boot configuration in web recovery first.\n");
 		return CMD_RET_FAILURE;
@@ -137,8 +141,9 @@ static int tyfza1_boot(struct cmd_tbl *cmdtp, int flag, int argc, char *const ar
 	image = map_sysmem(0x05000000, size);
 	ret = ubi_volume_read_quiet(volume, image, 0, size);
 	unmap_sysmem(image);
-	if (ret || tyfza1_check_fit(0x05000000, size))
-		return CMD_RET_FAILURE;
+	if (ret) return CMD_RET_FAILURE;
+	if (tyfza1_check_fit(0x05000000, size))
+		return tyfza1_boot_stock(0x05000000, size, slot) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
 	/* The existing boot script uses root_mtd and b_conf for both boards. */
 	if (env_set("b_conf", conf) ||
 	    env_set("root_mtd", slot ? "31:12" : "31:9") ||

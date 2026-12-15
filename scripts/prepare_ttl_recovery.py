@@ -117,6 +117,8 @@ def recovery_script(bundle):
         check(f'cmp.l {CURRENT + 0x400 + index * 128 + 40:x} '
               f'{CURRENT + 0x1fbe00 + index * 128 + 40:x} 2', 'primary and backup FIP lengths differ')
 
+    check(f'cmp.b {CURRENT + 0x40000:x} {CURRENT + 0x100000:x} {FIP:x}',
+          'existing FIPs differ; cannot choose a safe copy to erase')
     lines.append('if itest.s "${ttl_action}" == write; then true; else '
                  'echo TTL CHECK OK - no Flash changed; run ttl_cleanup; exit 0; fi')
     check('setenv mtdparts "mtdparts=nand0:768k@0x40000(ttl_fip0),768k@0x100000(ttl_fip1)"',

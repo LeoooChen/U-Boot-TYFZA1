@@ -1,0 +1,415 @@
+--- a/cortina_spi_nand.h
++++ b/cortina_spi_nand.h
+@@ -289,6 +289,7 @@
+ 	u32		ecc_strength;
+ 	u8		refresh_threshold;
+ 	u8		lun;
++	bool		ecc_restore_pending;
+ 	u8      numchips;
+ 	struct nand_ecclayout *ecclayout;
+ 	struct spi_nand_onfi_params	 onfi_params;
+--- a/cortina_spi_nand.c
++++ b/cortina_spi_nand.c
+@@ -470,7 +470,7 @@
+ 
+ 	/* Wait command ready */
+ 	if (wait_flash_cmd_rdy(SFLASH_CMD_TIMEOUT) != 0)
+-		printf("%s: command timeout!\n", __func__);
++		return -ETIMEDOUT;
+ 
+ 	return 0;
+ }
+@@ -947,7 +947,7 @@
+ 
+ 	/* Wait command ready */
+ 	if (wait_flash_cmd_rdy(SFLASH_CMD_TIMEOUT) != 0)
+-		printf("%s: command timeout!\n", __func__);
++		return -ETIMEDOUT;
+ 
+ 
+ 	/* Erase block
+--- a/cortina_spi_nand_base.c
++++ b/cortina_spi_nand_base.c
+@@ -459,7 +459,7 @@
+ 	if (ret < 0){
+         spinand_err("EE: %s cmd:0x%x die:%d\n", __func__, cmd.cmd, info->die_sel_op.die[lun]);
+     }
+-    info->lun = lun;
++    info->lun = ret ? 0xff : lun;
+     return ret;
+ }
+ 
+@@ -490,14 +490,17 @@
+ static int spi_nand_enable_ecc(struct spi_nand_info *info)
+ {
+ 	u8 cfg = 0;
++	int ret;
+     if(((info->mfr_id==SPI_NAND_MFR_FMSH)&&(info->dev_id==0x92)) ||
+        ((info->mfr_id==SPI_NAND_MFR_FMSH)&&(info->dev_id==0xD2))) {
+-        spi_nand_get_feature_register(info, 0x90, &cfg);
++        ret = spi_nand_get_feature_register(info, 0x90, &cfg);
++        if (ret) return ret;
+         cfg |= CFG_ECC_ENABLE;
+         return spi_nand_set_feature_register(info, 0x90, &cfg);
+     }
+ 
+-	spi_nand_get_cfg(info, &cfg);
++	ret = spi_nand_get_cfg(info, &cfg);
++	if (ret) return ret;
+ 	if ((cfg & CFG_ECC_MASK) == CFG_ECC_ENABLE)
+ 		return 0;
+ 	cfg |= CFG_ECC_ENABLE;
+@@ -516,15 +519,18 @@
+ static int spi_nand_disable_ecc(struct spi_nand_info *info)
+ {
+ 	u8 cfg = 0;
++	int ret;
+     if (((info->mfr_id==SPI_NAND_MFR_FMSH)&&(info->dev_id==0x92)) ||
+         ((info->mfr_id==SPI_NAND_MFR_FMSH)&&(info->dev_id==0xD2))) {
+ 
+-        spi_nand_get_feature_register(info, 0x90, &cfg);
++        ret = spi_nand_get_feature_register(info, 0x90, &cfg);
++        if (ret) return ret;
+         cfg &= ~CFG_ECC_ENABLE;
+         return spi_nand_set_feature_register(info, 0x90, &cfg);
+     }
+ 
+-	spi_nand_get_cfg(info, &cfg);
++	ret = spi_nand_get_cfg(info, &cfg);
++	if (ret) return ret;
+ 	if ((cfg & CFG_ECC_MASK) == CFG_ECC_ENABLE) {
+ 		cfg &= ~CFG_ECC_ENABLE;
+ 		return spi_nand_set_cfg(info, &cfg);
+@@ -544,7 +550,8 @@
+ static int spi_nand_enable_quad_io(struct spi_nand_info *info)
+ {
+ 	u8 cfg = 0;
+-	spi_nand_get_cfg(info, &cfg);
++	int ret = spi_nand_get_cfg(info, &cfg);
++	if (ret) return ret;
+ 	if ((cfg & CFG_QE_MASK) == CFG_QE_ENABLE)
+ 		return 0;
+ 	cfg |= CFG_QE_ENABLE;
+@@ -979,7 +986,11 @@
+ 	int count = 0;
+ 
+ 	while (get_timer(start) < timeout || count < MIN_TRY_COUNT) {
+-		spi_nand_read_status(info, &status);
++		int err = spi_nand_read_status(info, &status);
++		if (err) {
++			if (s) *s = 0;
++			return err;
++		}
+ 		if ((status & STATUS_OIP_MASK) == STATUS_READY) {
+ 			ret = 0;
+ 			goto out;
+@@ -1048,17 +1059,19 @@
+ static int spi_nand_reset(struct spi_nand_info *info)
+ {
+ 	struct spi_nand_cmd cmd;
++	int ret;
+ 
+ 	memset(&cmd, 0, sizeof(struct spi_nand_cmd));
+ 	cmd.cmd = SPI_NAND_CMD_RESET;
+ 
+-	if (info->spinand_command_fn(&cmd) < 0)
++	ret = info->spinand_command_fn(&cmd);
++	if (ret)
+ 		spinand_err("spi_nand reset failed!\n");
+ 
+ 	/* elapse 2ms before issuing any other command */
+ 	udelay(2000);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ /**
+@@ -1106,6 +1119,15 @@
+ 	return 0;
+ }
+ 
++static int spi_nand_restore_ecc(struct spi_nand_info *info)
++{
++	int ret;
++	if (!info->ecc_restore_pending) return 0;
++	ret = info->enable_ecc(info);
++	if (!ret) info->ecc_restore_pending = false;
++	return ret;
++}
++
+ /**
+  * spi_nand_do_read_page - read page from flash to buffer
+  * @chip: spi nand chip structure
+@@ -1129,7 +1151,7 @@
+ {
+ 	int ret;
+ 	unsigned int ecc_error = 0;
+-	u8 status;
++	u8 status = 0;
+ 	int lun_num=0, from;
+ 
+ #ifdef CONFIG_NAND_HIDE_BAD
+@@ -1144,18 +1166,24 @@
+     }
+ #endif
+ 
++	ret = spi_nand_restore_ecc(info);
++	if (ret) return ret;
+ 	if (info->options & SPI_NAND_NEED_DIE_SELECT){
+         from = (page_addr<<info->page_shift);
+         lun_num = from >> info->lun_shift;
+-		spi_nand_lun_select(info, lun_num);
++		ret = spi_nand_lun_select(info, lun_num);
++		if (ret) return ret;
+         if(lun_num){
+             page_addr = (from&info->lun_mask)>>info->page_shift;
+         }
+     }
+ 	if (ecc_off) {
+-		info->disable_ecc(info);
++		info->ecc_restore_pending = true;
++		ret = info->disable_ecc(info);
++		if (ret) goto restore;
+     }
+-	spi_nand_read_page_to_cache(info, page_addr);
++	ret = spi_nand_read_page_to_cache(info, page_addr);
++	if (ret) goto restore;
+ 	ret = spi_nand_wait(info, &status);
+ 	if (ret < 0) {
+ #ifdef CONFIG_NAND_HIDE_BAD
+@@ -1163,7 +1191,7 @@
+ #else
+ 		spinand_err("waiting Die#%d page#0x%x timeout (0x%x): spi_nand_read_page_to_cache\n", lun_num, page_addr, status);
+ #endif
+-		return ret;
++		goto restore;
+ 	}
+ 	if (!ecc_off) {
+ 		info->get_ecc_status(info, status, corrected, &ecc_error);
+@@ -1186,11 +1214,13 @@
+             }
+ 		}
+ 	}
+-    if (ecc_off) {
+-        info->enable_ecc(info);
+-    }
+-    ret = spi_nand_read_from_cache(info, page_addr, column, len, buf);
+-    return ret;
++restore:
++	if (ecc_off) {
++		int err = spi_nand_restore_ecc(info);
++		if (!ret) ret = err;
++	}
++	if (ret) return ret;
++	return spi_nand_read_from_cache(info, page_addr, column, len, buf);
+ }
+ 
+ /**
+@@ -1215,7 +1245,7 @@
+ static int spi_nand_do_write_page(struct spi_nand_info *info, uint32_t page_addr,
+ 				uint32_t column, const u_char *buf, size_t len, bool ecc_off, bool clr_cache)
+ {
+-	u8 status;
++	u8 status = 0;
+ 	bool p_fail = false;
+ 	int ret = 0;
+     int lun_num=0, from;
+@@ -1232,21 +1262,30 @@
+     }
+ #endif
+ 
++	ret = spi_nand_restore_ecc(info);
++	if (ret) return ret;
+ 	if (info->options & SPI_NAND_NEED_DIE_SELECT){
+         from = (page_addr<<info->page_shift);
+         lun_num = from >> info->lun_shift;
+-		spi_nand_lun_select(info, lun_num);
++		ret = spi_nand_lun_select(info, lun_num);
++		if (ret) return ret;
+         if(lun_num){
+             page_addr = (from&info->lun_mask)>>info->page_shift;
+         }
+     }
+-	if (ecc_off)
+-		info->disable_ecc(info);
++	if (ecc_off) {
++		info->ecc_restore_pending = true;
++		ret = info->disable_ecc(info);
++		if (ret) goto restore;
++	}
+ 
+-	spi_nand_write_enable(info);
+-	spi_nand_program_data_to_cache(info, page_addr,
++	ret = spi_nand_write_enable(info);
++	if (ret) goto restore;
++	ret = spi_nand_program_data_to_cache(info, page_addr,
+ 					column, len, buf, clr_cache);
+-	spi_nand_program_execute(info, page_addr);
++	if (ret) goto restore;
++	ret = spi_nand_program_execute(info, page_addr);
++	if (ret) goto restore;
+ 	ret = spi_nand_wait(info, &status);
+ 	if (ret < 0) {
+ #ifdef CONFIG_NAND_HIDE_BAD
+@@ -1254,7 +1293,7 @@
+ #else
+         spinand_err("waiting Die#%d page#0x%x timeout (0x%x): spi_nand_program_execute\n", lun_num, page_addr, status);
+ #endif
+-		return ret;
++		goto restore;
+ 	}
+ 	if ((status & STATUS_P_FAIL_MASK) == STATUS_P_FAIL) {
+ #ifdef CONFIG_NAND_HIDE_BAD
+@@ -1267,8 +1306,11 @@
+ 	if (p_fail)
+ 		ret = -EIO;
+ 
+-	if (ecc_off)
+-		info->enable_ecc(info);
++restore:
++	if (ecc_off) {
++		int err = spi_nand_restore_ecc(info);
++		if (!ret) ret = err;
++	}
+ 
+ 	return ret;
+ }
+@@ -1437,7 +1479,7 @@
+ 		page_addr++;
+ 	}
+ out:
+-	if (max_bitflip >= info->refresh_threshold)
++	if (!ret && max_bitflip >= info->refresh_threshold)
+ 		ret = -EUCLEAN;
+ 	if (failed)
+ 		ret = -EBADMSG;
+@@ -2020,18 +2062,17 @@
+ 	struct mtd_oob_ops ops = {0};
+ 	uint32_t block_addr;
+ 	u8 bad[2] = {0, 0};
+-	u8 ret = 0;
++	int ret;
+ 
+ 	block_addr = offs >> info->block_shift;
+ 	ops.mode = MTD_OPS_RAW;
+ 	ops.ooblen = 2;
+ 	ops.oobbuf = bad;
+ 
+-	spi_nand_do_read_oob(info, block_addr << info->block_shift, &ops);
+-	if (bad[0] != 0xFF || bad[1] != 0xFF)
+-		ret =  1;
+-
+-	return ret;
++	ret = spi_nand_do_read_oob(info, block_addr << info->block_shift, &ops);
++	if (ret) return ret;
++	if (ops.oobretlen != sizeof(bad)) return -EIO;
++	return bad[0] != 0xff || bad[1] != 0xff;
+ }
+ 
+ /**
+@@ -2080,11 +2121,12 @@
+ 	while (len) {
+ 		WATCHDOG_RESET();
+ 		/* Check if we have a bad block, we do not erase bad blocks! */
+-		if (spi_nand_block_isbad(info, ((loff_t) page_addr) <<
+-					info->page_shift)) {
++		ret = spi_nand_block_isbad(info, ((loff_t) page_addr) << info->page_shift);
++		if (ret < 0) goto erase_exit;
++		if (ret > 0) {
+ 			spinand_err("%s: attempt to erase a bad block at 0x%012llx\n",
+ 			__func__, ((loff_t) page_addr) << info->page_shift);
+-            ret = 1;
++            ret = -EIO;
+ 			goto erase_exit;
+ 		}
+ #ifdef CONFIG_NAND_HIDE_BAD
+@@ -2101,14 +2143,16 @@
+         pa_be4xlat += pages_per_block;
+ #endif
+ 
+-		spi_nand_write_enable(info);
+-
+         if (info->options & SPI_NAND_NEED_DIE_SELECT){
+             from = (page_addr<<info->page_shift);
+             lun_num = from >> info->lun_shift;
+-            spi_nand_lun_select(info, lun_num);
++            ret = spi_nand_lun_select(info, lun_num);
++            if (ret) goto erase_exit;
+         }
+-		spi_nand_erase_one_block(info, (lun_num?((from&info->lun_mask)>>info->page_shift):page_addr));
++		ret = spi_nand_write_enable(info);
++		if (ret) goto erase_exit;
++		ret = spi_nand_erase_one_block(info, (lun_num?((from&info->lun_mask)>>info->page_shift):page_addr));
++		if (ret) goto erase_exit;
+ 		ret = spi_nand_wait(info, &status);
+ 		if (ret < 0) {
+ #ifdef CONFIG_NAND_HIDE_BAD
+@@ -2187,7 +2231,8 @@
+ 
+ 	while (len) {
+ 		WATCHDOG_RESET();
+-		spi_nand_write_enable(info);
++		ret = spi_nand_restore_ecc(info);
++		if (ret) goto erase_exit;
+ #ifdef CONFIG_NAND_HIDE_BAD
+         pa_in_out = pa_be4xlat;
+         ret = xlat_offset_to_skip_factory_bad(info, &pa_in_out);
+@@ -2205,9 +2250,13 @@
+         if (info->options & SPI_NAND_NEED_DIE_SELECT){
+             from = (page_addr<<info->page_shift);
+             lun_num = from >> info->lun_shift;
+-            spi_nand_lun_select(info, lun_num);
++            ret = spi_nand_lun_select(info, lun_num);
++            if (ret) goto erase_exit;
+         }
+-		spi_nand_erase_one_block(info, (lun_num?((from&info->lun_mask)>>info->page_shift):page_addr));
++		ret = spi_nand_write_enable(info);
++		if (ret) goto erase_exit;
++		ret = spi_nand_erase_one_block(info, (lun_num?((from&info->lun_mask)>>info->page_shift):page_addr));
++		if (ret) goto erase_exit;
+ 		ret = spi_nand_wait(info, &status);
+ 		if (ret < 0) {
+ #ifdef CONFIG_NAND_HIDE_BAD
+@@ -3368,6 +3417,7 @@
+     struct nand_chip *chip = mtd_to_nand(mtd);
+     struct spi_nand_info *info = (struct spi_nand_info *) chip->priv;
+ 	u8 id[SPI_NAND_MAX_ID_LEN] = {0};
++	int ret;
+ 
+     /* Sanity Check */
+ 	if(!chip || !info)
+@@ -3380,8 +3430,10 @@
+     /* Set spi-nand-command function first  */
+     info->spinand_command_fn = ca_spinand_cmd_fn;
+ 
+-	spi_nand_reset(info);
+-	spi_nand_read_id(info, id);
++	ret = spi_nand_reset(info);
++	if (ret) return ret;
++	ret = spi_nand_read_id(info, id);
++	if (ret) return ret;
+ 
+ 
+ 	if (spi_nand_scan_id_table(info, id)){
+@@ -3413,14 +3465,17 @@
+     uint32_t need_die_sel =(info->options&SPI_NAND_NEED_DIE_SELECT)?1:0;
+     do {
+         if (info->options&SPI_NAND_NEED_QE_ENABLE) {
+-            spi_nand_enable_quad_io(info);
++            ret = spi_nand_enable_quad_io(info);
++            if (ret) return ret;
+         }
+ 
+         spi_nand_lock_block(info, BL_ALL_UNLOCKED);
+-        info->enable_ecc(info);
++        ret = info->enable_ecc(info);
++        if (ret) return ret;
+ 
+         if (need_die_sel) {
+-            spi_nand_lun_select(info, 1);
++            ret = spi_nand_lun_select(info, 1);
++            if (ret) return ret;
+         }
+    } while(need_die_sel--);
+ 
