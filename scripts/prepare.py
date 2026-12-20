@@ -66,6 +66,9 @@ def main():
         out = board / "vendor/spi_nand" / name
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(common / "spi_nand" / name, out)
+    subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i",
+                    str(ROOT / "scripts/patches/tyfza1-nand-io-errors.patch")],
+                   cwd=board / "vendor/spi_nand", check=True)
     regs = dest / "arch/arm/include/asm/arch-taurus/registers.h"
     regs.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(vendor / "arch/arm/include/asm/arch-taurus/registers.h", regs)
@@ -198,7 +201,45 @@ def main():
     replace(board / "vendor/spi_nand/cortina_spi_nand_base.c",
             "ident_done:\n", "ident_done:\n    mtd->size = info->size;\n")
     replace(board / "vendor/spi_nand/spi-nand-core.c", "#include <nand.h>", "#include <nand.h>\n#include <linux/mtd/rawnand.h>")
+    nand = board / "vendor/spi_nand/cortina_spi_nand_base.c"
+    replace(nand, '    SPI_NAND_INFO("DS35Q4GM-IB",',
+            '    SPI_NAND_INFO("DS35Q2GBS-IB", 0xE5, 0xB2, PAGE_2KB, OOB_128B, PAGES_PER_BLK, 2048, 1, 8, SPI_NAND_NEED_QE_ENABLE),\n'
+            '    SPI_NAND_INFO("DS35Q4GM-IB",')
+    replace(nand, '    SPI_NAND_INFO("FM25G02BI3",',
+            '    SPI_NAND_INFO("FM25G02D", 0xA1, 0xF2, PAGE_2KB, OOB_64B, PAGES_PER_BLK, 2048, 1, 4, SPI_NAND_NEED_QE_ENABLE),\n'
+            '    SPI_NAND_INFO("FM25G02BI3",')
+    replace(nand, "static int spi_nand_enable_ecc(struct spi_nand_info *info)",
+            '#include "../../nand-batch.inc"\n\nstatic int spi_nand_enable_ecc(struct spi_nand_info *info)')
+    for operation, enable in [("enable", 1), ("disable", 0)]:
+        signature = f"static int spi_nand_{operation}_ecc(struct spi_nand_info *info)\n{{\n\tu8 cfg = 0;\n\tint ret;"
+        replace(nand, signature, signature +
+                f"\n    if (info->mfr_id == SPI_NAND_MFR_FMSH && info->dev_id == 0xF2)\n"
+                f"        return spi_nand_fm25g02d_set_ecc(info, {enable});")
+    for manufacturer, device, decoder, layout in [
+            ("dosilicon", "0xB2", "ds35q2gbs", "micron_ecc_layout_128"),
+            ("fmsh", "0xF2", "fm25g02d", "fm25g02d_ecc_layout")]:
+        signature = (f"static void spi_nand_{manufacturer}_ecc_status(struct spi_nand_info *info, "
+                     "uint32_t status, uint32_t *corrected, uint32_t *ecc_error)\n{\n    switch(info->dev_id) {")
+        replace(nand, signature, signature + f"\n        case {device}:\n"
+                f"            spi_nand_{decoder}_ecc_status(info, status, corrected, ecc_error);\n            break;\n")
+        setter = f"            info->get_ecc_status = spi_nand_{manufacturer}_ecc_status;"
+        replace(nand, setter, setter + f"\n            if (info->dev_id == {device})\n"
+                f"                info->ecclayout = &{layout};")
     shutil.copytree(ROOT / "overlay", dest, dirs_exist_ok=True)
+    shutil.copy2(ROOT / "sources" / lock["reference"]["directory"] / "cmd/ubi.c", dest / "cmd/ubi.c")
+    subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i",
+                    str(ROOT / "scripts/patches/tyfza1-ubi-update.patch")], cwd=dest, check=True)
+    lzma_tools = dest / "lib/lzma/LzmaTools.c"
+    shutil.copy2(ROOT / "sources" / lock["reference"]["directory"] / "lib/lzma/LzmaTools.c", lzma_tools)
+    replace(lzma_tools, "SizeT compressedSize = (SizeT)(length - LZMA_PROPS_SIZE);",
+            "SizeT compressedSize;\n\n    if (length < LZMA_DATA_OFFSET)\n"
+            "        return SZ_ERROR_INPUT_EOF;\n    compressedSize = length - (LZMA_DATA_OFFSET);")
+    nand_env = dest / "env/nand.c"
+    shutil.copy2(ROOT / "sources" / lock["reference"]["directory"] / "env/nand.c", nand_env)
+    replace(nand_env, "static int env_nand_save(void)",
+            '#ifdef CONFIG_TARGET_TYFZA1\n#include "tyfza1-nand-save.inc"\n#endif\n\nstatic int env_nand_save(void)')
+    replace(nand_env, "\tret = env_export(env_new);",
+            "#ifdef CONFIG_TARGET_TYFZA1\n\treturn tyfza1_env_nand_save(location, env_new);\n#endif\n\n\tret = env_export(env_new);")
     version, commit = build_identity(ROOT)
     replace(dest / "configs/tyfza1_defconfig", 'CONFIG_IDENT_STRING=" TYFZA1"', f'CONFIG_IDENT_STRING=" TYFZA1 {version}"')
     (dest / "include/tyfza1_build.h").write_text(
@@ -271,6 +312,18 @@ def main():
     # Preserve the complete frontend while reducing the two-FIP flash footprint.
     http = dest / "net/lwip/httpd.c"
     shutil.copy2(reference_path := ROOT / "sources" / lock["reference"]["directory"] / "net/lwip/httpd.c", http)
+    replace(http, '''\t\t\tif (!request.size) {
+\t\t\t\tret = ubi_volume_get_size(request.target, &used_bytes,
+\t\t\t\t\t\t\t  NULL);
+\t\t\t\tif (ret)
+\t\t\t\t\treturn CMD_RET_FAILURE;
+\t\t\t\trequest.size = used_bytes;
+\t\t\t}''', '''\t\t\tret = ubi_volume_get_size(request.target, &used_bytes, NULL);
+\t\t\tif (ret || request.size > used_bytes) {
+\t\t\t\tputs("UBI backup unavailable: check the volume state and requested length.\\n");
+\t\t\t\treturn CMD_RET_FAILURE;
+\t\t\t}
+\t\t\tif (!request.size) request.size = used_bytes;''')
     page = dest / "net/lwip/httpd-page.html"
     page_source = ROOT / "overlay/net/lwip/httpd-page.html"
     raw = page_source.read_bytes() if page_source.exists() else reference_path.with_name("httpd-page.html").read_bytes()
@@ -338,8 +391,14 @@ static int run_storage_job(void)
     replace(http, '''\tphase = "erase";
 \tret = storage_mtd_erase(mtd, request.offset, request.size);''', '''\tret = storage_mtd_check_write(mtd, request.offset, buffer, request.size);
 \tif (ret) goto out_unmap;
+\tif (!strcmp(mtd->name, HTTPD_UBI_PART)) {
+\t\tret = tyfza1_detach_for_raw_write();
+\t\tif (ret) goto out_unmap;
+\t}
 \tphase = "erase";
 \tret = storage_mtd_erase(mtd, request.offset, request.size);''')
+    replace(http, '\tphase = "erase";\n\tprintf("NAND scrub:',
+            '\tret = tyfza1_detach_for_raw_write();\n\tif (ret) goto out;\n\tphase = "erase";\n\tprintf("NAND scrub:')
     replace(http, '"httpd_ipaddr", "httpd_netmask",', '"httpd_ipaddr", "httpd_netmask", "httpd_dhcp", "tyf_bootconf",')
     replace(http, '\tif (httpd_running)\n\t\treturn 0;', '\tif (httpd_running)\n\t\treturn 0;\n\tif (env_get_yesno("httpd_dhcp") == 0) with_dhcp = false;')
     replace(http, '\t\tret = env_set(env_key, env_value[0] ? env_value : NULL);', '''\t\tif (!strcmp(env_key, "tyf_bootconf")) {

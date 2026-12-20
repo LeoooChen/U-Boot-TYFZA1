@@ -21,6 +21,7 @@ class BootSlotTests(unittest.TestCase):
 #include <errno.h>
 #include <libfdt.h>
 #define CMD_RET_FAILURE 1
+#define CMD_RET_SUCCESS 0
 #define FIT_FDT_PROP "fdt"
 typedef unsigned long ulong;
 struct cmd_tbl {int unused;};
@@ -43,6 +44,8 @@ static int ubi_volume_read_quiet(char *v,char *buf,long off,size_t n){
  memcpy(buf,image+off,n);return 0;
 }
 static int tyfza1_check_fit(ulong addr,size_t n){(void)addr;checked++;return fit_error || n!=fdt_totalsize(image)?-EINVAL:0;}
+static bool tyfza1_restore_reboot_required(void){return false;}
+static int tyfza1_boot_stock(ulong a,size_t n,int slot){(void)a;(void)n;(void)slot;return -EINVAL;}
 static int run_command(const char *cmd,int flags){(void)cmd;(void)flags;sourced++;return 0;}
 static int run_commandf(const char *fmt,...){
  va_list ap;va_start(ap,fmt);char cmd[160];vsnprintf(cmd,sizeof(cmd),fmt,ap);va_end(ap);

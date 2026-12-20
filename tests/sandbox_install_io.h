@@ -15,8 +15,8 @@
 #define UBI_EXCLUSIVE 1
 #define malloc_cache_aligned malloc
 struct ubi_device;
-struct ubi_volume {struct ubi_device *ubi;int vol_id,reserved_pebs,usable_leb_size;char name[32];};
-struct ubi_device {int ubi_num,avail_pebs,leb_size,ro_mode,beb_rsvd_level,beb_rsvd_pebs;struct ubi_volume *volumes[128];};
+struct ubi_volume {struct ubi_device *ubi;int vol_id,reserved_pebs,usable_leb_size,updating,changing_leb,upd_marker,corrupted;char name[32];};
+struct ubi_device {int ubi_num,avail_pebs,leb_size,ro_mode,beb_rsvd_level,beb_rsvd_pebs;unsigned int vtbl_slots;struct ubi_volume *volumes[128];};
 struct ubi_volume_desc {struct ubi_volume *vol;};
 static struct ubi_device dev,*ubi_devices[]={&dev};
 static struct ubi_volume vols[14];

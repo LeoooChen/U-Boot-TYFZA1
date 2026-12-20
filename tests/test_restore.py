@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import unittest
+from test_formats import update_gpt_crcs
 
 ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / "overlay/board/realtek/tyfza1"
@@ -30,7 +31,7 @@ class RestoreTests(unittest.TestCase):
 static void no_poll(void) {}
 int test_loader(const void *data,size_t size){return tyfza1_install_loader((ulong)data,size,false,no_poll);}
 int test_reset(const void *image, size_t size) {
- restore_release();
+ restore_release(); reboot_required=false;
  if (flash) munmap(flash, 0x10000000);
  flash = mmap(NULL, 0x10000000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
  if (flash == MAP_FAILED || size != 0x200000) return -1;
@@ -44,7 +45,7 @@ int test_job(const char *op, const void *image, size_t size, size_t total, size_
 }
 size_t test_metric(int key) {
  switch(key) { case 0:return allocation_live; case 1:return allocation_peak;
- case 2:return allocation_max; case 3:return erased_count; case 4:return references; }
+ case 2:return allocation_max; case 3:return erased_count; case 4:return references; case 5:return reboot_required; }
  return 0;
 }
 size_t test_erase_at(size_t i) { return i<erased_count ? erased[i] : (size_t)-1; }
@@ -174,10 +175,64 @@ int test_range(size_t offset, size_t size, unsigned char value) {
 
     def test_bad_blocks_keep_their_physical_offsets(self):
         id = self.begin(); self.lib.test_fault(4, BOOT+BLOCK)
-        self.assertEqual(self.job("restore-chunk", self.chunk, CHUNK, offset=BOOT, id=id), 0)
+        data = b"\xa5" * BLOCK + b"\xff" * BLOCK + b"\xa5" * (CHUNK-2*BLOCK)
+        self.assertEqual(self.job("restore-chunk", data, CHUNK, offset=BOOT, id=id), 0)
         self.assertEqual(self.lib.test_range(BOOT, BLOCK, 0xa5), 0)
         self.assertEqual(self.lib.test_range(BOOT+BLOCK, BLOCK, 0xff), 0)
         self.assertEqual(self.lib.test_range(BOOT+2*BLOCK, BLOCK, 0xa5), 0)
+
+    def test_new_bad_block_with_data_is_rejected_before_chunk_erase(self):
+        id = self.begin(); self.lib.test_fault(4, BOOT+CHUNK-BLOCK)
+        self.assertNotEqual(self.job("restore-chunk", self.chunk, CHUNK, offset=BOOT, id=id), 0)
+        self.assertEqual(self.state().next, BOOT)
+        self.assertEqual(self.lib.test_metric(3), 0)
+        self.assertEqual(self.lib.test_metric(5), 0)
+
+    def test_bad_fip_block_refuses_full_restore_before_data_writes(self):
+        self.lib.test_fault(4, 0x180000)
+        self.assertNotEqual(self.job('restore-start', self.loader, BOOT, TOTAL), 0)
+        self.assertFalse(self.state().active)
+        self.assertEqual(self.lib.test_metric(3), 0)
+        self.assertEqual(self.job('restore-stock-start', self.loader, BOOT, TOTAL), 0)
+
+    def test_bad_primary_is_repaired_before_touching_verified_secondary(self):
+        bundle = (ROOT / 'output/release/tyfza1-uboot-universal.bin').read_bytes()
+        for profile in ('4ge', '2p5g'):
+            original = (ROOT / f'inputs/{profile}-boot.bin').read_bytes()
+            damaged = original[:0x40000] + b'\xff' * 4 + original[0x40004:]
+            self.assertEqual(self.lib.test_reset(damaged, BOOT), 0)
+            self.lib.test_fault(0, 0x40000)
+            self.assertNotEqual(self.lib.test_loader(bundle, len(bundle)), 0)
+            self.assertEqual(self.lib.test_metric(3), 1)
+            self.assertEqual(self.lib.test_erase_at(0), 0x40000)
+            self.assertEqual(self.lib.test_range(0x100000, 1, original[0x100000]), 0)
+
+    def test_other_device_gpt_with_valid_crcs_is_rejected(self):
+        other = bytearray(self.loader.raw[:BOOT])
+        for header, entries in ((0x200, 0x400), (0x1ffe00, 0x1fbe00)):
+            other[header+56] ^= 1
+            update_gpt_crcs(other, header, entries)
+        for op in ('restore-start', 'restore-stock-start'):
+            self.assertNotEqual(self.job(op, bytes(other), BOOT, TOTAL), 0)
+            self.assertFalse(self.state().active)
+            self.assertEqual(self.lib.test_metric(3), 0)
+
+    def test_stock_restore_keeps_boot_even_with_different_backup_bl33(self):
+        original = (ROOT / 'inputs/4ge-boot.bin').read_bytes()
+        self.assertEqual(self.job("restore-stock-start", original, BOOT, TOTAL), 0)
+        id = self.state().id
+        self.write_all(id)
+        before = self.lib.test_metric(3)
+        self.assertEqual(self.job("restore-finish", id=id), 0)
+        self.assertEqual(self.lib.test_metric(3), before)
+        self.assertTrue(all(self.lib.test_erase_at(i) >= BOOT for i in range(before)))
+        self.assertEqual(self.lib.test_metric(5), 1)
+
+    def test_cancel_after_writing_still_requires_reboot(self):
+        id = self.begin()
+        self.assertEqual(self.job("restore-chunk", self.chunk, CHUNK, offset=BOOT, id=id), 0)
+        self.assertEqual(self.job("restore-cancel", id=id), 0)
+        self.assertEqual(self.lib.test_metric(5), 1)
 
     def test_corrected_ecc_is_accepted(self):
         id = self.begin(); self.lib.test_fault(3, 1)

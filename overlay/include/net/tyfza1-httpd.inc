@@ -8,12 +8,18 @@ static int tyf_http_parse_restore(struct http_json_request *request,
 				const char *operation, u64 upload)
 {
 	u64 total, offset, id;
-	bool start = !strcmp(operation, "restore-start");
+	bool start = !strcmp(operation, "restore-start") || !strcmp(operation, "restore-stock-start");
 	bool chunk = !strcmp(operation, "restore-chunk");
 	bool finish = !strcmp(operation, "restore-finish");
 	bool cancel = !strcmp(operation, "restore-cancel");
-	if (!start && !chunk && !finish && !cancel)
-		return tyfza1_restore_status()->active ? -EBUSY : 1;
+	if (!start && !chunk && !finish && !cancel) {
+		if (tyfza1_restore_status()->active) return -EBUSY;
+		if (tyfza1_restore_reboot_required() && strcmp(operation, "reset")) {
+			puts("Reboot after NAND restore before starting another operation.\n");
+			return -EBUSY;
+		}
+		return 1;
+	}
 	if (json_uint(request, "total", &total) || total > SIZE_MAX ||
 	    json_uint(request, "offset", &offset) || offset > SIZE_MAX ||
 	    json_uint(request, "restore_id", &id) || id > 0xffffffffU)
@@ -33,6 +39,8 @@ static void tyf_http_restore_info(struct http_json *json)
 	json_printf(json, ",\"restore_active\":%s,\"restore_id\":%u,"
 		    "\"restore_offset\":%zu,\"restore_total\":%zu",
 		    state->active ? "true" : "false", state->id, state->next, state->total);
+	json_printf(json, ",\"restore_reboot_required\":%s",
+		    tyfza1_restore_reboot_required() ? "true" : "false");
 }
 
 static bool tyf_http_upload_safe(ulong address, size_t size)

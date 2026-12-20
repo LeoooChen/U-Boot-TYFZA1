@@ -1,0 +1,66 @@
+--- a/cmd/ubi.c
++++ b/cmd/ubi.c
+@@ -291,8 +291,11 @@
+ 	if (!vol)
+ 		return ENODEV;
+ 
+-	if (used_bytes)
++	if (used_bytes) {
++		if (vol->updating || vol->changing_leb) return EBUSY;
++		if (vol->upd_marker || vol->corrupted) return EBADMSG;
+ 		*used_bytes = vol->used_bytes;
++	}
+ 	if (reserved_bytes)
+ 		*reserved_bytes = vol->reserved_pebs *
+ 			(ubi->leb_size - vol->data_pad);
+@@ -417,11 +420,16 @@
+ 	if (vol == NULL)
+ 		return ENODEV;
+ 
+-	if (!vol->updating) {
++	if (!vol->updating || !vol->upd_buf) {
+ 		printf("UBI volume update was not initiated\n");
+ 		return EINVAL;
+ 	}
+ 
++	if (vol->upd_received > vol->upd_bytes || size > INT_MAX ||
++	    size > vol->upd_bytes - vol->upd_received) {
++		puts("Chunk exceeds the remaining update size.\n");
++		return EINVAL;
++	}
+ 	err = ubi_more_update_data(ubi, vol, buf, size);
+ 	if (err < 0) {
+ 		printf("Couldnt or partially wrote data\n");
+@@ -439,6 +447,7 @@
+ 			ubi_warn(ubi, "volume %d on UBI device %d is corrupt",
+ 				 vol->vol_id, ubi->ubi_num);
+ 			vol->corrupted = 1;
++			return EBADMSG;
+ 		}
+ 
+ 		vol->checked = 1;
+@@ -452,16 +461,20 @@
+ 	size_t full_size)
+ {
+ 	int err;
+-	int rsvd_bytes;
++	size_t rsvd_bytes;
+ 	struct ubi_volume *vol;
+ 
+ 	vol = ubi_find_volume(volume);
+ 	if (vol == NULL)
+ 		return ENODEV;
+ 
+-	rsvd_bytes = vol->reserved_pebs * (ubi->leb_size - vol->data_pad);
+-	if (size > rsvd_bytes) {
+-		printf("size > volume size! Aborting!\n");
++	if (vol->updating || vol->changing_leb) {
++		puts("UBI update still open. Finish it or reboot into recovery before retrying.\n");
++		return EBUSY;
++	}
++	rsvd_bytes = (size_t)vol->reserved_pebs * vol->usable_leb_size;
++	if (size > INT_MAX || size > full_size || full_size > rsvd_bytes) {
++		puts("Invalid UBI chunk or total update size.\n");
+ 		return EINVAL;
+ 	}
+ 

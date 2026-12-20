@@ -38,7 +38,8 @@ static int mock_ioctl(int fd, unsigned long request, ...) {
 }
 static ssize_t mock_pread(int fd, void *data, size_t size, off_t offset) {
  ssize_t n = pread(fd, data, size, offset);
- if (fault == 3 && offset == 0x100000 && n > 0) ((char *)data)[0] ^= 1;
+ if (((fault == 3 && offset == 0x100000) || (fault == 4 && offset == 0x40000)) && n > 0)
+  ((char *)data)[0] ^= 1;
  return n;
 }
 #define main flasher_program_main
@@ -47,20 +48,25 @@ static ssize_t mock_pread(int fd, void *data, size_t size, off_t offset) {
 #include "tools/flash_uboot.c"
 #undef main
 int test_write(int fd, const unsigned char *data, int mode) {
- fault = mode; erases = 0; return write_fips(fd, data);
+ fault = mode; erases = 0; return write_fips(fd, data, 1);
 }
 int test_erases(void) { return erases; }
 unsigned int test_offset(int i) { return offsets[i]; }
 int test_select(const unsigned char *bundle, const unsigned char *current) {
  struct tyf_payload selected;
- const char *variant = select_boot_profile(bundle, current, &selected);
+ int first;
+ const char *variant = select_boot_profile(bundle, current, &selected, &first);
  return variant ? strcmp(variant, "4ge") != 0 : -1;
 }
-int test_install(int fd, const unsigned char *bundle, const unsigned char *current) {
+int test_install_fault(int fd, const unsigned char *bundle, const unsigned char *current, int mode) {
  struct tyf_payload selected;
- fault = erases = 0;
- if (!select_boot_profile(bundle, current, &selected)) return -1;
- return write_fips(fd, selected.data);
+ int first;
+ fault = mode; erases = 0;
+ if (!select_boot_profile(bundle, current, &selected, &first)) return -1;
+ return write_fips(fd, selected.data, first);
+}
+int test_install(int fd, const unsigned char *bundle, const unsigned char *current) {
+ return test_install_fault(fd, bundle, current, 0);
 }
 ''')
         board = ROOT / 'overlay/board/realtek/tyfza1'
@@ -72,6 +78,7 @@ int test_install(int fd, const unsigned char *bundle, const unsigned char *curre
         cls.lib = C.CDLL(str(library)); cls.lib.test_write.argtypes = [C.c_int, C.c_void_p, C.c_int]
         cls.lib.test_select.argtypes = [C.c_void_p, C.c_void_p]
         cls.lib.test_install.argtypes = [C.c_int, C.c_void_p, C.c_void_p]
+        cls.lib.test_install_fault.argtypes = [C.c_int, C.c_void_p, C.c_void_p, C.c_int]
         cls.image = bytes((i//BLOCK + 1) % 256 for i in range(BOOT))
         cls.buffer = C.create_string_buffer(cls.image)
 
@@ -86,6 +93,9 @@ int test_install(int fd, const unsigned char *bundle, const unsigned char *curre
 
     def stock_with_reported_lengths(self, variant):
         current = bytearray((ROOT / f'evidence/stock-boot/{variant}-boot.bin').read_bytes())
+        if variant == '4ge':
+            smaller = (ROOT / 'output/candidate-4ge/taurus_spi_nand_loader.img').read_bytes()
+            current[0x40000:0x1c0000] = smaller[0x40000:0x1c0000]
         for header, entries in ((0x200, 0x400), (0x1ffe00, 0x1fbe00)):
             for index, last in enumerate((0x79e, 0xd9e)):
                 struct.pack_into('<Q', current, entries + index * 128 + 0x28, last)
@@ -157,5 +167,33 @@ int test_install(int fd, const unsigned char *bundle, const unsigned char *curre
         result, offsets, before, after = self.run_write(3)
         self.assertNotEqual(result, 0); self.assertEqual(offsets, [0x100000])
         self.assertEqual(after[:0x100000], before[:0x100000])
+
+    def test_corrupt_primary_never_erases_secondary_before_primary_readback(self):
+        bundle = (ROOT / 'output/release/tyfza1-uboot-universal.bin').read_bytes()
+        for variant in ('4ge', '2p5g'):
+            original = (ROOT / f'evidence/stock-boot/{variant}-boot.bin').read_bytes()
+            damaged = bytearray(original)
+            _, offset, length, _ = struct.unpack_from('<16sQQQ', damaged, 0x40000 + 16 + 8 * 40)
+            damaged[0x40000 + offset + length - 1] ^= 1
+            before = bytes(damaged)
+            with self.subTest(variant=variant), tempfile.TemporaryFile() as flash:
+                flash.write(before); flash.flush()
+                self.assertNotEqual(self.lib.test_install_fault(flash.fileno(), bundle, before, 4), 0)
+                self.assertEqual(self.lib.test_erases(), 1)
+                self.assertEqual(self.lib.test_offset(0), 0x40000)
+                flash.seek(0x100000)
+                self.assertEqual(flash.read(), original[0x100000:])
+                self.assertEqual(self.lib.test_install(flash.fileno(), bundle, before), 0)
+                self.assertEqual([self.lib.test_offset(i) for i in range(self.lib.test_erases())], FIPS[6:] + FIPS[:6])
+
+    def test_no_verified_current_copy_rejects_without_erase(self):
+        bundle = (ROOT / 'output/release/tyfza1-uboot-universal.bin').read_bytes()
+        before = bytearray((ROOT / 'evidence/stock-boot/4ge-boot.bin').read_bytes())
+        for base in (0x40000, 0x100000):
+            _, offset, length, _ = struct.unpack_from('<16sQQQ', before, base + 16 + 8 * 40)
+            before[base + offset + length - 1] ^= 1
+        with tempfile.TemporaryFile() as flash:
+            self.assertNotEqual(self.lib.test_install(flash.fileno(), bundle, bytes(before)), 0)
+            self.assertEqual(self.lib.test_erases(), 0)
 
 if __name__ == '__main__': unittest.main()

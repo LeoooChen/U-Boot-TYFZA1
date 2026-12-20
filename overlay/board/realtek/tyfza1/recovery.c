@@ -12,6 +12,7 @@
 #include <tyfza1_recovery.h>
 #include <lzma/LzmaTools.h>
 #include <linux/libfdt.h>
+#include "certificates.h"
 #include "formats.h"
 
 static int volume_verify(char *name, const void *data, size_t length,
@@ -144,18 +145,40 @@ static int resize_root(struct ubi_volume *root, int lebs)
 	return ret;
 }
 
-static int installed_openwrt_slot(int committed)
+static int check_ubi_idle(const struct ubi_device *ubi)
+{
+	unsigned int id;
+	for (id = 0; id < ubi->vtbl_slots; id++) {
+		const struct ubi_volume *vol = ubi->volumes[id];
+		if (vol && (vol->updating || vol->changing_leb)) {
+			printf("UBI update still open on %s. Finish it or reboot into recovery before retrying.\n", vol->name);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+
+static int installed_openwrt_slot(const struct ubi_device *ubi, int committed)
 {
 	struct fdt_header header;
 	struct tyf_payload image;
 	char name[16];
 	const char *description;
 	unsigned char *buffer;
-	unsigned int found = 0;
+	unsigned int found = 0, interrupted = 0;
 	int slot, ret, length;
 	size_t used;
 	for (slot = 0; slot < 2; slot++) {
+		const struct ubi_volume *kernel = ubi->volumes[slot ? 6 : 3];
+		const struct ubi_volume *root = ubi->volumes[slot ? 7 : 4];
 		snprintf(name, sizeof(name), "ubi_k%d", slot);
+		if (!kernel || strcmp(kernel->name, name) ||
+		    (root && strcmp(root->name, slot ? "ubi_r1" : "ubi_r0"))) return -EINVAL;
+		if (kernel->upd_marker || kernel->corrupted ||
+		    (root && (root->upd_marker || root->corrupted))) {
+			interrupted |= 1U << slot;
+			continue;
+		}
 		ret = ubi_volume_get_size(name, &used, NULL);
 		if (ret) return -EINVAL;
 		if (used < sizeof(header)) continue;
@@ -181,32 +204,41 @@ static int installed_openwrt_slot(int committed)
 		free(buffer);
 		if (ret) return -EINVAL;
 	}
+	if (interrupted == 3) {
+		puts("Both system slots are damaged or incomplete; cannot select a target automatically.\n");
+		return -EINVAL;
+	}
+	if (interrupted) return interrupted == 2;
 	if (found == 3) return committed;
 	if (found) return found == 2;
 	return 1 - committed;
+}
+
+static int save_slot_value(const char *name, char max, char saved[2])
+{
+	const char *value = env_get(name);
+	if (!value) return 0;
+	if (value[0] < '0' || value[0] > max || value[1]) return -EINVAL;
+	saved[0] = value[0];
+	return 0;
 }
 
 int tyfza1_install_system(ulong address, size_t size, void (*poll)(void))
 {
 	struct tyf_firmware fw;
 	const void *input = map_sysmem(address, size);
-	const char *committed = env_get("sw_commit"), *installed = env_get("tyfza1_slot");
 	char kernel[16], root[16];
-	char old_commit[2] = "0", old_active[2] = "0", old_try[2] = "2", old_slot[2] = "";
+	char old_commit[2] = "", old_active[2] = "", old_try[2] = "", old_slot[2] = "";
 	struct ubi_device *ubi;
 	struct ubi_volume *rootvol, *data;
 	size_t capacity;
 	bool factory_v1;
 	int slot, root_lebs, available, ret = -EINVAL;
 
-	if (committed && strcmp(committed, "0") && strcmp(committed, "1")) goto out;
-	if (committed) old_commit[0] = committed[0];
-	if (installed) {
-		if (strcmp(installed, "0") && strcmp(installed, "1")) goto out;
-		old_slot[0] = installed[0];
-	}
-	if (env_get("sw_active")) old_active[0] = env_get("sw_active")[0];
-	if (env_get("sw_tryactive")) old_try[0] = env_get("sw_tryactive")[0];
+	if (save_slot_value("sw_commit", '1', old_commit) ||
+	    save_slot_value("sw_active", '1', old_active) ||
+	    save_slot_value("sw_tryactive", '2', old_try) ||
+	    save_slot_value("tyfza1_slot", '1', old_slot)) goto out;
 	if (tyfza1_check_sysupgrade(input, size, &factory_v1, poll) ||
 	    tyf_parse_sysupgrade(input, size, &fw) || verify_system_fit(&fw.kernel)) {
 		puts("Expected an intact OpenWrt sysupgrade with fwtool metadata and a FIT matching the saved boot configuration.\n");
@@ -216,13 +248,15 @@ int tyfza1_install_system(ulong address, size_t size, void (*poll)(void))
 	if (ret) goto out;
 	ubi = ubi_devices[0];
 	if (!ubi || ubi->ro_mode) { ret = -EROFS; goto out; }
+	ret = check_ubi_idle(ubi);
+	if (ret) goto out;
 	if (!factory_v1 && ((ubi->volumes[12] && !strcmp(ubi->volumes[12]->name, "tyfza1_factory")) ||
 			    (ubi->volumes[13] && !strcmp(ubi->volumes[13]->name, "tyfza1_factory_backup")))) {
 		puts("Migrated calibration requires factory-v1 firmware.\n");
 		ret = -EINVAL; goto out;
 	}
 	/* Older Linux installers never persisted tyfza1_slot: inspect their FITs. */
-	slot = installed ? old_slot[0] - '0' : installed_openwrt_slot(old_commit[0] - '0');
+	slot = old_slot[0] ? old_slot[0] - '0' : installed_openwrt_slot(ubi, old_commit[0] == '1');
 	if (slot < 0) { ret = slot; goto out; }
 	snprintf(kernel, sizeof(kernel), "ubi_k%d", slot);
 	snprintf(root, sizeof(root), "ubi_r%d", slot);
@@ -269,9 +303,9 @@ int tyfza1_install_system(ulong address, size_t size, void (*poll)(void))
 	if (!ret) ret = env_set("tyfza1_slot", slot ? "1" : "0");
 	if (!ret) ret = env_save();
 	if (ret) {
-		env_set("sw_commit", old_commit);
-		env_set("sw_active", old_active);
-		env_set("sw_tryactive", old_try);
+		env_set("sw_commit", old_commit[0] ? old_commit : NULL);
+		env_set("sw_active", old_active[0] ? old_active : NULL);
+		env_set("sw_tryactive", old_try[0] ? old_try : NULL);
 		env_set("tyfza1_slot", old_slot[0] ? old_slot : NULL);
 	} else {
 		printf("Slot %d written, read back and committed.\n", slot);
@@ -289,15 +323,14 @@ static int read_mtd(struct mtd_info *mtd, size_t offset, size_t length, void *ou
 	return ret ? ret : done == length ? 0 : -EIO;
 }
 
-int tyfza1_validate_loader(ulong address, size_t size)
+static int validate_loader(ulong address, size_t size, bool local_backup, int *first)
 {
-	struct tyf_fip next;
 	const unsigned char *input = map_sysmem(address, size);
 	unsigned char *current = NULL;
 	struct mtd_info *mtd = NULL;
 	int ret = -EINVAL;
 
-	if (tyf_parse_loader(input, size, &next) || tyfza1_loader_certificates(input, size)) goto out;
+	if (tyfza1_loader_certificates(input, size)) goto out;
 	mtd_probe_devices();
 	mtd = get_mtd_device_nm("boot");
 	if (IS_ERR(mtd)) { ret = PTR_ERR(mtd); mtd = NULL; goto out; }
@@ -307,14 +340,29 @@ int tyfza1_validate_loader(ulong address, size_t size)
 	if (!current) { ret = -ENOMEM; goto out; }
 	ret = read_mtd(mtd, 0, TYF_BOOT_SIZE, current);
 	if (ret) goto out;
-	ret = tyf_loader_preserves_device(input, size, current, TYF_BOOT_SIZE) ? -EINVAL : 0;
+	if (local_backup && (memcmp(current, input, TYF_FIP0_OFFSET) ||
+	    memcmp(current + TYF_FIP1_OFFSET + TYF_FIP_SIZE,
+		   input + TYF_FIP1_OFFSET + TYF_FIP_SIZE,
+		   TYF_BOOT_SIZE - TYF_FIP1_OFFSET - TYF_FIP_SIZE))) {
+		puts("The backup GPT or reserved boot data differs from this device.\n");
+		ret = -EINVAL;
+		goto out;
+	}
+	*first = tyfza1_loader_update_first(input, size, current, TYF_BOOT_SIZE);
+	ret = *first < 0 ? -EINVAL : 0;
 	if (ret)
-		puts("Loader must preserve this device's GPT, BL2, BL31 and reserved bytes.\n");
+		puts("No compatible, verified existing FIP to preserve.\n");
 out:
 	free(current);
 	if (mtd) put_mtd_device(mtd);
 	unmap_sysmem(input);
 	return ret;
+}
+
+int tyfza1_validate_loader(ulong address, size_t size, bool local_backup)
+{
+	int first;
+	return validate_loader(address, size, local_backup, &first);
 }
 
 size_t tyfza1_loader_write_size(void)
@@ -330,7 +378,7 @@ int tyfza1_install_loader(ulong address, size_t size, bool bl2, void (*poll)(voi
 	unsigned char *check = NULL;
 	struct mtd_info *mtd;
 	size_t base, offset, done;
-	int copy, ret;
+	int copy, pass, first = 0, ret;
 	/* Taurus has no separate AN758x preloader partition. */
 	if (bl2) return -EINVAL;
 	bundle = map_sysmem(address, size);
@@ -341,12 +389,13 @@ int tyfza1_install_loader(ulong address, size_t size, bool bl2, void (*poll)(voi
 		struct tyf_payload match = {0};
 		unsigned int i, matches = 0;
 		for (i = 0; i < ARRAY_SIZE(profiles); i++) {
+			int candidate_first;
 			ret = tyf_select_loader(bundle, size, profiles[i], &selected);
 			if (ret || tyfza1_loader_certificates(selected.data, selected.size)) {
 				matches = 0; ret = -EINVAL; break;
 			}
-			ret = tyfza1_validate_loader(map_to_sysmem(selected.data), selected.size);
-			if (!ret) { match = selected; matches++; }
+			ret = validate_loader(map_to_sysmem(selected.data), selected.size, false, &candidate_first);
+			if (!ret) { match = selected; first = candidate_first; matches++; }
 			else if (ret != -EINVAL) break;
 			if (size == TYF_BOOT_SIZE) break;
 		}
@@ -367,8 +416,8 @@ int tyfza1_install_loader(ulong address, size_t size, bool bl2, void (*poll)(voi
 		ret = mtd_block_isbad(mtd, offset);
 		if (ret) { ret = ret < 0 ? ret : -EIO; goto out; }
 	}
-	/* Finish and verify FIP1 before touching FIP0. No offset shifting in boot. */
-	for (copy = 1; copy >= 0; copy--) {
+	for (pass = 0; pass < 2; pass++) {
+		copy = first ^ pass;
 		base = copy ? TYF_FIP1_OFFSET : TYF_FIP0_OFFSET;
 		for (offset = base; offset < base + TYF_FIP_SIZE; offset += mtd->erasesize) {
 			struct erase_info erase = { .mtd = mtd, .addr = offset, .len = mtd->erasesize };
@@ -410,6 +459,8 @@ int tyfza1_rebuild_ubi(void (*poll)(void))
 	if (ret) return ret;
 	ubi = ubi_devices[0];
 	if (!ubi || ubi->ro_mode) return -EROFS;
+	ret = check_ubi_idle(ubi);
+	if (ret) return ret;
 	available = ubi->avail_pebs;
 	if (ubi->beb_rsvd_level > ubi->beb_rsvd_pebs)
 		available -= ubi->beb_rsvd_level - ubi->beb_rsvd_pebs;
@@ -450,4 +501,10 @@ int tyfza1_rebuild_ubi(void (*poll)(void))
 	}
 	puts("UBI system volumes rebuilt; factory, FPGA and board trees stayed in Flash. Install a system before booting.\n");
 	return 0;
+}
+
+int tyfza1_detach_for_raw_write(void)
+{
+	int ret = ubi_devices[0] ? check_ubi_idle(ubi_devices[0]) : 0;
+	return ret ? ret : ubi_detach();
 }

@@ -8,7 +8,7 @@
  try{
   const total=256*1024*1024;
   flashBytes=total;
-  for(const mode of ['success','upload-fail','write-fail','cancel','wrong-size']){
+  for(const mode of ['success','stock-success','upload-fail','write-fail','cancel','wrong-size']){
    const calls=[],uploads=[];
    let next=2*1024*1024;
    Object.defineProperty(input,'files',{configurable:true,value:[{
@@ -17,7 +17,7 @@
    }]});
    task=async payload=>{
     calls.push({...payload});
-    if(payload.operation==='restore-start')return {restore_id:9617,restore_offset:next};
+    if(payload.operation===(mode==='stock-success'?'restore-stock-start':'restore-start'))return {restore_id:9617,restore_offset:next};
     check(payload.restore_id===9617,'Restore session id lost');
     if(payload.operation==='restore-chunk'){
      check(payload.offset===next,'Out-of-order chunk');
@@ -36,10 +36,10 @@
     return {upload_id:uploads.length};
    };
    remoteBusy=false;localBusy=false;serverRestore=0;activeRestore=0;
-   await el('allFlashButton').onclick();
+   await el(mode==='stock-success'?'stockRestoreButton':'allFlashButton').onclick();
    const operations=calls.map(c=>c.operation);
-   if(mode==='success'){
-    check(operations[0]==='restore-start'&&operations.at(-1)==='restore-finish','Restore start/finish order wrong');
+   if(mode==='success'||mode==='stock-success'){
+    check(operations[0]===(mode==='stock-success'?'restore-stock-start':'restore-start')&&operations.at(-1)==='restore-finish','Restore start/finish order wrong');
     check(!operations.includes('restore-cancel'),'Successful restore was cancelled');
     check(uploads.reduce((n,u)=>n+u.size,0)===total,'Not every backup byte was uploaded');
     check(operations.filter(x=>x==='restore-chunk').length===64,'Unexpected chunk count');

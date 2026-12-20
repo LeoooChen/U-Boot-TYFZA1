@@ -8,4 +8,8 @@ struct tyf_crypto {
 			  const void *signature, size_t signature_size);
 };
 int tyf_verify_certificates(const void *loader, size_t size, const struct tyf_crypto *crypto);
+int tyf_verify_update_first(const void *next, size_t next_size, const void *current,
+			    size_t current_size, const struct tyf_crypto *crypto);
+int tyfza1_loader_update_first(const void *next, size_t next_size, const void *current,
+			       size_t current_size);
 #endif

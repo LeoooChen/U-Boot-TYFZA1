@@ -46,8 +46,15 @@ static int firmware_verify_pss(const void *key, size_t key_size,
 	return rsa_verify_with_pkey(&info, hash, (void *)signature, size);
 }
 
+static const struct tyf_crypto crypto = { firmware_sha256, firmware_verify_pss };
+
 int tyfza1_loader_certificates(const void *loader, size_t size)
 {
-	const struct tyf_crypto crypto = { firmware_sha256, firmware_verify_pss };
 	return tyf_verify_certificates(loader, size, &crypto);
+}
+
+int tyfza1_loader_update_first(const void *next, size_t next_size, const void *current,
+			       size_t current_size)
+{
+	return tyf_verify_update_first(next, next_size, current, current_size, &crypto);
 }

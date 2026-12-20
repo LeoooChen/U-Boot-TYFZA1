@@ -3,6 +3,7 @@
 """Run the real U-Boot DER, RSA, PSS and SHA implementation in U-Boot sandbox."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import struct
 from unittest.mock import patch
 import zlib
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -24,6 +26,11 @@ for name in ("formats.h", "formats.c", "certificates.h", "certificates.c", "cert
     shutil.copy2(ROOT / "overlay/board/realtek/tyfza1" / name, testlib / name)
 shutil.copy2(ROOT / "tests/sandbox_cert_command.c", testlib / "test-command.c")
 shutil.copy2(ROOT / "tests/sandbox_ttl_command.c", testlib / "ttl-command.c")
+# Only replace the final kernel jump; keep the production stock parser and env APIs.
+stock = (ROOT / "overlay/board/realtek/tyfza1/stock.c").read_text()
+stock = stock.replace('int tyfza1_boot_stock(', 'int fixture_stock_handoff(const char *fmt, ...);\n#define run_commandf fixture_stock_handoff\nint tyfza1_boot_stock(')
+(testlib / "stock.c").write_text(stock)
+shutil.copy2(ROOT / "tests/sandbox_stock_command.c", testlib / "stock-command.c")
 # Execute the production FIT/configuration checker with real U-Boot image APIs.
 recovery = (ROOT / "overlay/board/realtek/tyfza1/recovery.c").read_text()
 includes = recovery[:recovery.index("static int volume_verify")]
@@ -40,7 +47,7 @@ installer = recovery[recovery.index("static int volume_verify"):recovery.index("
 installer += recovery[recovery.index("static int resize_root"):recovery.index("static int read_mtd")]
 (testlib / "install-test.c").write_text((ROOT / "tests/sandbox_install_io.h").read_text() + installer + (ROOT / "tests/sandbox_install_command.c").read_text())
 shutil.copy2(ROOT / "overlay/board/realtek/tyfza1/sysupgrade.c", testlib / "sysupgrade.c")
-(testlib / "Makefile").write_text("obj-y += formats.o certificates.o certificate-crypto.o test-command.o ttl-command.o fit-check.o boot-config.o fit-command.o boot-test.o install-test.o sysupgrade.o boot-capture.o\n")
+(testlib / "Makefile").write_text("obj-y += formats.o certificates.o certificate-crypto.o test-command.o ttl-command.o fit-check.o boot-config.o fit-command.o boot-test.o install-test.o sysupgrade.o boot-capture.o stock.o stock-command.o\n")
 makefile = source / "lib/Makefile"
 line = "obj-$(CONFIG_SANDBOX) += tyfza1-cert-test/\n"
 if line not in makefile.read_text():
@@ -95,7 +102,7 @@ def update_gpt_crcs(data, header, table):
     struct.pack_into('<I', data, header + 16, zlib.crc32(data[header:header + 92]))
 
 
-identity = bytearray(four)
+identity = bytearray(two)
 for h, e in ((0x200, 0x400), (0x1ffe00, 0x1fbe00)):
     identity[h + 56:h + 72] = bytes(range(16))
     identity[e + 16:e + 32] = b'\x42' * 16
@@ -103,6 +110,9 @@ for h, e in ((0x200, 0x400), (0x1ffe00, 0x1fbe00)):
         struct.pack_into('<Q', identity, e + i * 128 + 40, last)
     update_gpt_crcs(identity, h, e)
 cases.append(('per-device-gpt', bytes(identity), rescue, 'write', 0, 'installed', 2, 'TTL WRITE OK'))
+divergent = bytearray(four)
+divergent[0x40000 + 0x80000] ^= 1
+cases.append(('different-existing-fips', bytes(divergent), rescue, 'write', 0, 'unchanged', 0, 'TTL STOP'))
 for label, offset in (('bad-gpt-crc', 0x210), ('reserved-change', 0x1d0000)):
     damaged = bytearray(four); damaged[offset] ^= 1
     cases.append((label, bytes(damaged), rescue, 'write', 0, 'unchanged', 0, 'TTL STOP'))
@@ -233,9 +243,62 @@ for label,path,conf,slot,used,read_error,ok in [
 (ROOT / "build/sandbox-boot-results.json").write_text(json.dumps(boot_cases,indent=2)+"\n")
 print(json.dumps({"boot_cases":len(boot_cases),"result":"passed"}))
 
+stock_cases = []
+for variant, setting, stock_conf, other_conf in [('4GE', 'conf-1', 'conf-1', 'conf-0'),
+        ('2P5G', 'conf-0', 'conf-dts', None), ('PLAIN_2P5G', 'conf-0', 'conf-0', 'conf-1')]:
+    directory = os.getenv('TYF_STOCK_' + variant)
+    if not directory:
+        continue
+    for slot in (0, 1):
+        if variant == 'PLAIN_2P5G':
+            with ZipFile(directory) as archive:
+                kernel = archive.read(f'backup_partitions/ubi0_{3+3*slot}_k{slot}.bin')
+                root = archive.read(f'backup_partitions/ubi0_{4+3*slot}_r{slot}.bin')
+        else:
+            kernel = (Path(directory) / f'ubi0_{3+3*slot}-ubi_k{slot}.bin').read_bytes()
+            root = (Path(directory) / f'ubi0_{4+3*slot}-ubi_r{slot}.bin').read_bytes()
+        fit_size = struct.unpack_from('>I', kernel, 4)[0]
+        sample = fit_work / 'stock-test.itb'
+        sample.write_bytes(kernel[:fit_size])
+        alternate = 'conf-0' if setting == 'conf-1' else 'conf-1'
+        for choice, expected in ((setting, stock_conf), (alternate, other_conf)):
+            command = (f'host load hostfs - 1000000 {sample}; setenv tyf_bootconf {choice}; '
+                       f'setenv sw_commit {slot}; setenv bootargs previous; '
+                       f'tyfbfixture 1000000 {fit_size:x} {len(kernel):x} 0; printenv bootargs')
+            log = subprocess.run([str(binary), '-d', str(dtb), '-c', command],
+                                 capture_output=True, text=True, timeout=30).stdout
+            if expected is None:
+                if 'TYF BOOT REJECT' not in log or 'STOCK HANDOFF' in log:
+                    raise RuntimeError(log)
+                continue
+            handoff = 'STOCK HANDOFF command=bootm 5000000#' + expected
+            if (handoff not in log or f'volume=ubi_k{slot}' not in log or
+                    'TYF BOOT OK' not in log or 'bootargs=previous' not in log):
+                raise RuntimeError(log)
+            table = log.split('dm-verity,,0,ro,0 ', 1)[1].split('"', 1)[0].split()
+            sectors, _, version, dev, hashdev, data_size, hash_size, blocks, start, algo, digest, salt = table
+            device = '31:12' if slot else '31:9'
+            if ((version, dev, hashdev, data_size, hash_size, algo) !=
+                    ('1', device, device, '4096', '4096', 'sha256') or int(sectors) != 8 * int(blocks)):
+                raise RuntimeError(log)
+            level = root[:int(blocks)*4096]
+            levels = []
+            while len(level) > 4096:
+                hashes = b''.join(hashlib.sha256(bytes.fromhex(salt) + level[off:off+4096]).digest()
+                                  for off in range(0, len(level), 4096))
+                level = hashes + bytes(-len(hashes) % 4096)
+                levels.append(level)
+            tree = b''.join(reversed(levels))
+            if (hashlib.sha256(bytes.fromhex(salt) + level).hexdigest() != digest or
+                    root[int(start)*4096:][:len(tree)] != tree):
+                raise RuntimeError(f'{variant} slot {slot}: root does not match the boot verity table')
+        stock_cases.append(f'{variant} slot {slot}: {stock_conf} handoff, matching root tree, alternate setting checked')
+        sample.unlink()
+if stock_cases:
+    print(json.dumps({'stock_cases': stock_cases, 'result': 'passed'}))
+
 # Complete sysupgrade install matrix. Optional real user firmware uses the same code.
 import io
-import os
 import tarfile
 
 def add_metadata(data, factory=True):
@@ -263,6 +326,8 @@ for label,data in install_inputs:
         for old in (0,1):
             for previous,layout in [(-1,"oem"),(old,"migrated"),(old,"legacy")]:
                 cases.append(("normal",conf,old,previous,0,layout,True,data))
+            for layout,ok in [("interrupted",True),("open-update",False),("ambiguous-update",False)]:
+                cases.append((layout,conf,old,-1,0,layout,ok,data))
         for fault in (1,2,3,4,5,6,7,8,10,11,12,13):
             cases.append(("fault-"+str(fault),conf,0,1,fault,"migrated",False,data))
         for layout in ("readonly","low-space","wrong-id"):
@@ -303,7 +368,7 @@ for label,data in install_inputs:
         if ok and (fields.get("bytes")!="1" or fields.get("saves")!="1" or fields.get("commit")!=str(target) or fields.get("active")!=str(target) or fields.get("trying")!="2" or fields.get("slot")!=str(target) or fields.get("conf")!=conf):raise RuntimeError(line)
         if not ok and (fields.get("commit")!=str(old) or fields.get("active")!=str(old) or fields.get("trying")!="2" or fields.get("slot")!=(str(previous) if previous>=0 else "none")):raise RuntimeError(line)
         if not ok and fault!=7 and fields.get("saves")!="0":raise RuntimeError(line)
-        if case in ("readonly","low-space","wrong-id","root-corrupt","unset-conf","truncated","missing-metadata","legacy-metadata-migrated","missing-script","wrong-kernel-type") and fields.get("changed")!="0":raise RuntimeError(line)
+        if case in ("readonly","low-space","wrong-id","open-update","ambiguous-update","root-corrupt","unset-conf","truncated","missing-metadata","legacy-metadata-migrated","missing-script","wrong-kernel-type") and fields.get("changed")!="0":raise RuntimeError(line)
         install_rows.append({"input":label,"case":case,"conf":conf,"old":old,"previous":previous,"fault":fault,"layout":layout,"result":"passed","receipt":fields})
     package.write_bytes(data)
 report={"inputs":[{"name":label,"sha256":hashlib.sha256(data).hexdigest(),"bytes":len(data)} for label,data in install_inputs],"cases":install_rows,"scope":"Production sysupgrade/FIT/CRC/install with RAM-backed UBI and simulated env persistence; no device write or Linux boot"}

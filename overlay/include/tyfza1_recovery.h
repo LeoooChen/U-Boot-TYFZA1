@@ -22,12 +22,15 @@ void tyfza1_recovery_leds_progress(size_t bytes);
 void tyfza1_recovery_leds_poll(void);
 int tyfza1_install_system(ulong address, size_t size, void (*poll)(void));
 int tyfza1_check_fit(ulong address, size_t size);
+int tyfza1_boot_stock(ulong address, size_t size, int slot);
+bool tyfza1_restore_reboot_required(void);
 int tyfza1_boot_upload(ulong address, size_t size);
-int tyfza1_validate_loader(ulong address, size_t size);
+int tyfza1_validate_loader(ulong address, size_t size, bool local_backup);
 int tyfza1_loader_certificates(const void *loader, size_t size);
 int tyfza1_install_loader(ulong address, size_t size, bool bl2, void (*poll)(void));
 size_t tyfza1_loader_write_size(void);
 int tyfza1_rebuild_ubi(void (*poll)(void));
+int tyfza1_detach_for_raw_write(void);
 struct tyfza1_restore_status {
 	bool active;
 	u32 id;

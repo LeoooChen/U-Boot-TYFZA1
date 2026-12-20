@@ -10,7 +10,7 @@ static int do_tyfinstall(struct cmd_tbl *cmd,int flag,int argc,char *const argv[
  if(argc!=7)return CMD_RET_USAGE;
  addr=hextoul(argv[1],NULL);size=hextoul(argv[2],NULL);old=dectoul(argv[3],NULL);previous=simple_strtol(argv[4],NULL,10);fault=dectoul(argv[5],NULL);
  input=map_sysmem(addr,size);memset(&expected,0,sizeof(expected));tyf_parse_sysupgrade(input,size,&expected);
- memset(&dev,0,sizeof(dev));memset(vols,0,sizeof(vols));dev.leb_size=126976;
+ memset(&dev,0,sizeof(dev));memset(vols,0,sizeof(vols));dev.leb_size=126976;dev.vtbl_slots=128;
  changed=writes=save_calls=env_calls=0;selected_slot=previous>=0?previous:1-old;
  for(i=0;i<14;i++){
   free(stored[i]);stored[i]=NULL;lengths[i]=0;
@@ -23,6 +23,9 @@ static int do_tyfinstall(struct cmd_tbl *cmd,int flag,int argc,char *const argv[
  if(!strcmp(argv[6],"oem")){dev.volumes[12]=dev.volumes[13]=NULL;}
  if(!strcmp(argv[6],"wrong-id"))strcpy(vols[selected_slot?6:3].name,"other");
  if(!strcmp(argv[6],"readonly"))dev.ro_mode=1;
+ if(!strcmp(argv[6],"interrupted"))vols[selected_slot?6:3].upd_marker=1;
+ if(!strcmp(argv[6],"open-update"))vols[selected_slot?6:3].updating=1;
+ if(!strcmp(argv[6],"ambiguous-update")){vols[3].upd_marker=1;vols[7].upd_marker=1;}
  if(!strcmp(argv[6],"low-space")){vols[11].reserved_pebs=0;vols[4].reserved_pebs=vols[7].reserved_pebs=1;}
  ret=tyfza1_install_system(addr,size,no_poll);
  if(!ret){int k=selected_slot?6:3,r=selected_slot?7:4;bytes_ok=lengths[k]==expected.kernel.size&&lengths[r]==expected.root.size&&!memcmp(stored[k],expected.kernel.data,lengths[k])&&!memcmp(stored[r],expected.root.data,lengths[r]);}
